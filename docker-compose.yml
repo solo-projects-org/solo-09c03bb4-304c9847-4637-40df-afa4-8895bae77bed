@@ -1,0 +1,14 @@
+services:
+  cold-store-api:
+    build: .
+    container_name: cold-store-api
+    ports:
+      - "8000:8000"
+    volumes:
+      - cold-store-data:/data
+    environment:
+      COLD_STORE_DB: /data/coldstore.db
+    restart: unless-stopped
+
+volumes:
+  cold-store-data:
