@@ -156,6 +156,71 @@ def get_checks(conn: sqlite3.Connection, batch_id: str,
     ]
 
 
+def get_active_checks(conn: sqlite3.Connection, batch_id: str) -> list[Check]:
+    """Current checks in force: newest check row per sample (highest check_id)."""
+    rows = conn.execute(
+        "SELECT c.check_id, c.version, c.sample_id, c.low_c, c.high_c "
+        "FROM checks c "
+        "JOIN (SELECT sample_id, MAX(check_id) AS max_id FROM checks "
+        "      WHERE batch_id = ? GROUP BY sample_id) m "
+        "  ON m.max_id = c.check_id "
+        "WHERE c.batch_id = ? ORDER BY c.check_id",
+        (batch_id, batch_id),
+    ).fetchall()
+    return [
+        Check(
+            check_id=row["check_id"],
+            version=row["version"],
+            sample_id=row["sample_id"],
+            low_c=Decimal(row["low_c"]),
+            high_c=Decimal(row["high_c"]),
+        )
+        for row in rows
+    ]
+
+
+def get_check_by_id(
+    conn: sqlite3.Connection, batch_id: str, check_id: int
+) -> Optional[Check]:
+    row = conn.execute(
+        "SELECT check_id, version, sample_id, low_c, high_c FROM checks "
+        "WHERE batch_id = ? AND check_id = ?",
+        (batch_id, check_id),
+    ).fetchone()
+    if row is None:
+        return None
+    return Check(
+        check_id=row["check_id"],
+        version=row["version"],
+        sample_id=row["sample_id"],
+        low_c=Decimal(row["low_c"]),
+        high_c=Decimal(row["high_c"]),
+    )
+
+
+def insert_retest_group(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    version: int,
+    items: list[tuple[int, Decimal, Decimal]],
+) -> list[int]:
+    """Insert a whole retest group at one shared new check version.
+
+    ``items`` holds (sample_id, low, high) tuples ordered as submitted. The
+    caller runs this inside a write transaction so any failure rolls back
+    every row together.
+    """
+    check_ids: list[int] = []
+    for sample_id, low, high in items:
+        cur = conn.execute(
+            "INSERT INTO checks (batch_id, version, sample_id, low_c, high_c) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (batch_id, version, sample_id, str(low), str(high)),
+        )
+        check_ids.append(int(cur.lastrowid))
+    return check_ids
+
+
 def list_batches(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return conn.execute(
         "SELECT b.batch_id, b.probe_id, b.created_at, "

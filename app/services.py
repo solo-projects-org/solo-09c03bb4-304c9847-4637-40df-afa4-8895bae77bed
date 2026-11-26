@@ -148,6 +148,117 @@ def evaluate_batch(
     return entries, passing
 
 
+@dataclass(frozen=True)
+class RetestPlan:
+    """Minimum-retest plan computed while the batch is stopped by a conflict.
+
+    ``status`` is "feasible" when some candidate segment satisfies every
+    frozen (non-modifiable) check; otherwise no plan exists and ``reason``
+    explains why. For a feasible plan ``retest_checks`` holds the minimum
+    set of currently active checks that must be re-measured (checks failing
+    at ``trial_segment``), and ``trial_segment`` is one segment that passes
+    every check that survives without a retest.
+    """
+
+    status: str  # "feasible" | "no_segment_passed" | "all_checks_frozen"
+    reason: Optional[str]
+    retest_checks: tuple[Check, ...] = ()
+    trial_segment: Optional[tuple[int, int]] = None
+
+
+def plan_retest(
+    records: list[tuple[int, int]],
+    active_checks: list[Check],
+    frozen_check_ids: frozenset[int],
+) -> RetestPlan:
+    """Find the minimum set of checks to retest so the batch can resume.
+
+    A check whose id is in ``frozen_check_ids`` cannot be modified; every
+    other active check is a candidate for re-measurement. For every
+    candidate trial segment the checks that fail at that segment are exactly
+    the checks that would have to be retested for that segment to pass. A
+    segment is feasible only when none of its failing checks are frozen.
+
+    Each candidate segment is evaluated exactly once: the same loop gathers
+    its failing checks, so the whole-batch supply calculation is never
+    repeated for each alternative retest set. The feasible segment with the
+    fewest failing checks wins (ties broken by segment order).
+    """
+    n = len(records)
+    sample_index = {sample_id: idx for idx, (sample_id, _) in enumerate(records)}
+    frozen = set(frozen_check_ids)
+    mutable = [check for check in active_checks if check.check_id not in frozen]
+
+    best: Optional[tuple[int, tuple[int, int], list[Check]]] = None
+    saw_segment = False
+    for start, end in candidate_segments(n):
+        saw_segment = True
+        failing: list[Check] = []
+        frozen_failure = False
+        for check in active_checks:
+            idx = sample_index.get(check.sample_id)
+            if idx is None:
+                # An active check always references a stored sample; keep the
+                # guard defensive anyway: treat it as a hard failure.
+                failing.append(check)
+                if check.check_id in frozen:
+                    frozen_failure = True
+                continue
+            temp_code = records[idx][1]
+            value = Decimal(
+                converted_centi(temp_code, inside_segment=start <= idx < end)
+            ) / Decimal(100)
+            if not (check.low_c <= value <= check.high_c):
+                failing.append(check)
+                if check.check_id in frozen:
+                    frozen_failure = True
+        if frozen_failure:
+            continue
+        cost = len(failing)
+        if best is None or cost < best[0]:
+            best = (cost, (start, end), failing)
+        if cost == 0:
+            # No segment can have negative cost; stop scanning early.
+            break
+
+    if best is not None:
+        _, segment, failing = best
+        return RetestPlan(
+            status="feasible",
+            reason=None,
+            retest_checks=tuple(
+                sorted(failing, key=lambda check: check.check_id)
+            ),
+            trial_segment=segment,
+        )
+
+    if not saw_segment:
+        return RetestPlan(
+            status="no_segment_passed",
+            reason=(
+                "batch has fewer than 3 records: no internal trial segment "
+                "exists, so retesting cannot resume supply"
+            ),
+        )
+    if not mutable:
+        return RetestPlan(
+            status="all_checks_frozen",
+            reason=(
+                "every active check is frozen and no trial segment satisfies "
+                "them all; with no modifiable check left, retesting cannot "
+                "resolve the conflict"
+            ),
+        )
+    return RetestPlan(
+        status="no_segment_passed",
+        reason=(
+            "no trial segment satisfies every frozen (non-modifiable) check; "
+            "the frozen checks are mutually incompatible, so retesting the "
+            "other checks cannot resume supply"
+        ),
+    )
+
+
 def parse_decimal_interval(low_c, high_c) -> tuple[Decimal, Decimal]:
     """Validate inspector interval input and return exact Decimals."""
     try:

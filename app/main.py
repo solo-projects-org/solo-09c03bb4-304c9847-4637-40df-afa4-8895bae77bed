@@ -17,11 +17,23 @@ from .models import (
     CheckIn,
     CheckResponse,
     PendingItem,
+    RetestCheckItem,
+    RetestPlanRequest,
+    RetestPlanResponse,
+    RetestRecordedItem,
+    RetestSubmitRequest,
+    RetestSubmitResponse,
     SupplyResponse,
     WithdrawnItem,
     validate_interval,
 )
-from .services import diff_snapshots, evaluate_batch, snapshot_map
+from .services import (
+    Check,
+    diff_snapshots,
+    evaluate_batch,
+    plan_retest,
+    snapshot_map,
+)
 
 
 @asynccontextmanager
@@ -262,3 +274,225 @@ def get_supply(
         response.withdrawn = [WithdrawnItem(**item) for item in withdrawn_dicts]
 
     return response
+
+
+def _conflict(error: str, **extra) -> HTTPException:
+    detail = {"error": error}
+    detail.update(extra)
+    return HTTPException(status_code=409, detail=detail)
+
+
+@app.post("/api/batches/{batch_id}/retest-plan", response_model=RetestPlanResponse)
+def build_retest_plan(
+    batch_id: str,
+    payload: RetestPlanRequest,
+    conn: Connection = Depends(get_conn),
+):
+    """Read-only minimum-retest plan for a stopped (or any) batch.
+
+    Returns the check version the plan is based on, the minimum set of
+    currently active checks to re-measure and one trial segment that passes
+    every check left untouched. Frozen check ids must reference checks that
+    are still the current check of their sample.
+    """
+    if db.get_batch(conn, batch_id) is None:
+        raise HTTPException(status_code=404, detail="batch not found")
+
+    current = db.current_version(conn, batch_id)
+    if payload.seen_version != current:
+        raise _conflict(
+            "stale_version",
+            seen_version=payload.seen_version,
+            current_version=current,
+        )
+
+    if len(set(payload.frozen_check_ids)) != len(payload.frozen_check_ids):
+        raise HTTPException(
+            status_code=422, detail="frozen_check_ids must not contain duplicates"
+        )
+
+    active = db.get_active_checks(conn, batch_id)
+    active_by_id = {check.check_id: check for check in active}
+    for check_id in payload.frozen_check_ids:
+        if check_id not in active_by_id:
+            # Either the id never existed in this batch or it was superseded
+            # by a correction, so it cannot be pinned as the current check.
+            raise _conflict(
+                "check_not_current",
+                check_id=check_id,
+                current_version=current,
+            )
+
+    records = db.get_records(conn, batch_id)
+    plan = plan_retest(
+        records,
+        active,
+        frozenset(payload.frozen_check_ids),
+    )
+
+    if plan.status != "feasible":
+        return RetestPlanResponse(
+            batch_id=batch_id,
+            version=current,
+            plan_status=plan.status,
+            reason=plan.reason,
+            retest_checks=[],
+            trial_segment=None,
+            passing_segments=[],
+        )
+
+    return RetestPlanResponse(
+        batch_id=batch_id,
+        version=current,
+        plan_status="feasible",
+        reason=None,
+        retest_checks=[
+            RetestCheckItem(
+                check_id=check.check_id,
+                version=check.version,
+                sample_id=check.sample_id,
+                low_c=check.low_c,
+                high_c=check.high_c,
+            )
+            for check in plan.retest_checks
+        ],
+        trial_segment=list(plan.trial_segment),
+        passing_segments=[list(plan.trial_segment)],
+    )
+
+
+@app.post(
+    "/api/batches/{batch_id}/retests",
+    response_model=RetestSubmitResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def submit_retests(
+    batch_id: str,
+    payload: RetestSubmitRequest,
+    conn: Connection = Depends(get_conn),
+):
+    """Backfill a whole retest group at one shared new check version.
+
+    Nothing is written unless the optimistic version still matches, every
+    referenced check is the current check of its sample, the new intervals
+    are valid, and the resulting check set has at least one trial segment
+    that passes every check. Old check rows stay in the table as the
+    version archive.
+    """
+    if db.get_batch(conn, batch_id) is None:
+        raise HTTPException(status_code=404, detail="batch not found")
+
+    check_ids = [item.check_id for item in payload.items]
+    if len(set(check_ids)) != len(check_ids):
+        raise HTTPException(
+            status_code=422, detail="check_id values must not be repeated"
+        )
+
+    # Validate every new interval before opening the write transaction.
+    validated: list[tuple[int, Decimal, Decimal]] = []
+    for item in payload.items:
+        try:
+            low, high = validate_interval(item)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        validated.append((item.sample_id, low, high))
+
+    try:
+        with db.transaction(conn):
+            current = db.current_version(conn, batch_id)
+            if payload.seen_version != current:
+                raise _conflict(
+                    "stale_version",
+                    seen_version=payload.seen_version,
+                    current_version=current,
+                )
+
+            active = db.get_active_checks(conn, batch_id)
+            active_by_id = {check.check_id: check for check in active}
+
+            replacements: list[tuple[int, Check, Decimal, Decimal]] = []
+            for item, (_, low, high) in zip(payload.items, validated):
+                if not db.sample_exists(conn, batch_id, item.sample_id):
+                    raise HTTPException(
+                        status_code=404,
+                        detail="sample_id not found in batch",
+                    )
+                old = active_by_id.get(item.check_id)
+                if old is None:
+                    # Unknown id or a check already superseded: nothing to replace.
+                    raise _conflict(
+                        "check_not_current",
+                        check_id=item.check_id,
+                        current_version=current,
+                    )
+                if old.sample_id != item.sample_id:
+                    raise _conflict(
+                        "check_sample_mismatch",
+                        check_id=item.check_id,
+                        check_sample_id=old.sample_id,
+                        submitted_sample_id=item.sample_id,
+                    )
+                replacements.append((item.check_id, old, low, high))
+
+            # Rehearse the group against untouched checks before any insert.
+            replaced_ids = {check_id for check_id, _, _, _ in replacements}
+            simulated: list[Check] = [
+                check for check in active if check.check_id not in replaced_ids
+            ]
+            new_version = current + 1
+            for check_id, _, low, high in replacements:
+                simulated.append(
+                    Check(
+                        check_id=check_id,
+                        version=new_version,
+                        sample_id=next(
+                            item.sample_id
+                            for item in payload.items
+                            if item.check_id == check_id
+                        ),
+                        low_c=low,
+                        high_c=high,
+                    )
+                )
+
+            records = db.get_records(conn, batch_id)
+            _, passing = evaluate_batch(records, simulated)
+            if not passing:
+                raise _conflict(
+                    "retest_still_conflicts",
+                    message=(
+                        "no trial segment satisfies every check after applying "
+                        "the retest group; nothing was written"
+                    ),
+                    current_version=current,
+                )
+
+            new_check_ids = db.insert_retest_group(
+                conn, batch_id, new_version, validated
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # Transaction rolled back: no retest row and no new version persist.
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "write_failed", "message": str(exc)},
+        ) from exc
+
+    return RetestSubmitResponse(
+        batch_id=batch_id,
+        version=new_version,
+        supply_status="ok",
+        recorded=[
+            RetestRecordedItem(
+                check_id=new_id,
+                replaced_check_id=old.check_id,
+                version=new_version,
+                sample_id=old.sample_id,
+                low_c=low,
+                high_c=high,
+            )
+            for new_id, (_, old, low, high) in zip(new_check_ids, replacements)
+        ],
+        passing_segments=[list(segment) for segment in passing],
+    )
